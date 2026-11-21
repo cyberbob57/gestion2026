@@ -187,6 +187,120 @@ function destinationVirement(e) {
   }
   return '';
 }
+
+// ── Compte destinataire d'une mensualisation (épargne : Livret A, LDD…) ──
+// Stocké dans parametres.mensu_dest = { <id mensualisation>: <id compte> }
+// → aucune colonne SQL à ajouter dans la table mensualisations.
+function getMensuDests() {
+  try {
+    const o = JSON.parse((state.parametres && state.parametres['mensu_dest']) || '{}');
+    return (o && typeof o === 'object' && !Array.isArray(o)) ? o : {};
+  } catch { return {}; }
+}
+// Compte destinataire valide (compte secondaire existant) d'une mensualisation, sinon ''
+function mensuDest(m) {
+  const id = m && getMensuDests()[m.id];
+  return id && getComptes().slice(1).some(c => c.id === id) ? id : '';
+}
+async function setMensuDest(mensuId, compteId) {
+  const o = getMensuDests();
+  if (compteId) o[mensuId] = compteId; else delete o[mensuId];
+  const valeur = JSON.stringify(o);
+  await sb.from('parametres').upsert({ cle: 'mensu_dest', valeur }, { onConflict: 'cle' });
+  state.parametres['mensu_dest'] = valeur;
+}
+// Une mensualisation « épargne » (affiche le choix du compte destinataire)
+function estMensuEpargne(lp, ls) {
+  return /[ée]pargne|livret|\bldds?\b|cachemir/i.test(`${lp || ''} ${ls || ''}`);
+}
+// Fiche Mensuel d'où provient une ligne du Suivi (même libellé principal + secondaire)
+function masterDeSuivi(e) {
+  if (!e) return null;
+  return state.mensualisations.find(m =>
+    (m.libelle_principal  || '') === (e.libelle_principal  || '') &&
+    (m.libelle_secondaire || '') === (e.libelle_secondaire || '')) || null;
+}
+// Ligne « miroir » créditée sur le compte destinataire (même format que la saisie manuelle)
+function miroirMensuPayload(e, compteDest) {
+  const srcNom = (getComptes().find(c => c.id === suiviCompte(e)) || {}).nom || 'compte courant';
+  return {
+    annee: e.annee, mois: e.mois, jour: e.jour,
+    libelle_principal:  e.libelle_principal || 'Épargne',
+    libelle_secondaire: e.libelle_secondaire || null,
+    libelle_libre: e.debit != null ? `Versement depuis ${srcNom}` : `Versement vers ${srcNom}`,
+    type_operation: e.type_operation || 'Virement',
+    credit: e.debit  != null ? e.debit  : null,
+    debit:  e.credit != null ? e.credit : null,
+    compte: compteDest,
+    source_id: e.id,
+    is_mensualisation: false,
+  };
+}
+// Aligne les versements miroirs de toutes les lignes du Suivi issues d'une
+// mensualisation, pour une année : crée / met à jour (jour, montant, compte)
+// ou supprime si plus de compte destinataire. Renvoie le nombre de lignes touchées.
+async function syncMiroirsMensu(lp, ls, compteDest, annee) {
+  let q = sb.from('suivi_mensuel').select('*')
+    .eq('is_mensualisation', true).eq('annee', annee)
+    .eq('libelle_principal', lp || '');
+  q = ls ? q.eq('libelle_secondaire', ls) : q.is('libelle_secondaire', null);
+  const { data: lignes, error } = await q;
+  if (error || !lignes || lignes.length === 0) return 0;
+  const { data: miroirs } = await sb.from('suivi_mensuel').select('id,source_id')
+    .in('source_id', lignes.map(l => l.id));
+  const parSource = {};
+  (miroirs || []).forEach(x => { parSource[x.source_id] = x.id; });
+  let n = 0;
+  for (const l of lignes) {
+    const mid  = parSource[l.id];
+    const dest = compteDest && compteDest !== suiviCompte(l) ? compteDest : '';
+    if (dest) {
+      const p = miroirMensuPayload(l, dest);
+      const { error: e2 } = mid
+        ? await sb.from('suivi_mensuel').update(p).eq('id', mid)
+        : await sb.from('suivi_mensuel').insert(p);
+      if (!e2) n++;
+    } else if (mid) {
+      const { error: e3 } = await sb.from('suivi_mensuel').delete().eq('id', mid);
+      if (!e3) n++;
+    }
+  }
+  return n;
+}
+// Champ « Compte destinataire » du formulaire Mensuel
+function champCompteDestMensu(m) {
+  const secs = getComptes().slice(1);
+  const cur = m ? mensuDest(m) : '';
+  const visible = !!cur || estMensuEpargne(m && m.libelle_principal, m && m.libelle_secondaire);
+  return `
+    <div class="form-group" id="mensu-dest-grp" style="display:${visible ? '' : 'none'}">
+      <label>Compte destinataire (épargne)</label>
+      ${secs.length ? `
+      <select name="compte_dest" onchange="this.dataset.touched='1'"${cur ? ' data-touched="1"' : ''}>
+        <option value="">— Aucun —</option>
+        ${secs.map(c => `<option value="${c.id}"${c.id === cur ? ' selected' : ''}>${escHtml(c.nom)}</option>`).join('')}
+      </select>
+      <div class="sub" style="margin-top:4px;font-size:11px;color:var(--text-muted)">À chaque inscription des mensualisations, le montant est aussi crédité sur ce compte.</div>`
+      : `<div class="sub" style="font-size:12px;color:var(--text-muted)">Aucun compte d'épargne. Créez Livret A, LDD, Cachemire… dans Réglages → Comptes bancaires.</div>`}
+    </div>`;
+}
+// Affiche le champ dès que le libellé parle d'épargne, et propose le compte
+// dont le nom correspond au libellé (ex. libellé secondaire « Livret A »)
+function majChampDestMensu() {
+  const f = document.getElementById('mensu-form');
+  const g = document.getElementById('mensu-dest-grp');
+  if (!f || !g) return;
+  const lp  = f.querySelector('[name="libelle_principal"]')?.value || '';
+  const ls  = f.querySelector('[name="libelle_secondaire"]')?.value || '';
+  const sel = g.querySelector('select');
+  if (sel && sel.dataset.touched !== '1') {
+    const norm = s => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/\s+/g, ' ').trim();
+    const txt = norm(`${lp} ${ls}`);
+    const c = getComptes().slice(1).find(c => norm(c.nom) && txt.includes(norm(c.nom)));
+    sel.value = c ? c.id : '';
+  }
+  g.style.display = (estMensuEpargne(lp, ls) || (sel && sel.value)) ? '' : 'none';
+}
 function nomCompteActif() {
   const c = getComptes().find(x => x.id === getCompteActif());
   return c ? c.nom : 'Compte courant';
@@ -1007,6 +1121,7 @@ function getSuiviActuelMensu(m) {
   const entries = state.suivi.filter(e =>
     e.mois === state.mois + 1 &&
     e.annee === state.annee &&
+    !e.source_id &&                       // pas les versements miroirs (épargne)
     e.libelle_principal === m.libelle_principal &&
     (!m.libelle_secondaire || e.libelle_secondaire === m.libelle_secondaire)
   );
@@ -1223,6 +1338,7 @@ function renderMensualisation() {
           <div class="mensu-info">
             <div class="principal">${escHtml(m.libelle_principal)}</div>
             <div class="secondaire">${escHtml(m.libelle_secondaire || '—')}</div>
+            ${mensuDest(m) ? `<div class="mensu-dest">→ ${escHtml((getComptes().find(c => c.id === mensuDest(m)) || {}).nom || '')}</div>` : ''}
           </div>
           <div class="mensu-right">
             <div class="mensu-amount ${m.operation.toLowerCase()}">
@@ -1770,7 +1886,10 @@ async function togglePointe(id, current) {
   // Virement automatique : pointer une opération du compte courant qui
   // correspond à une règle crée (ou retire) le crédit sur le compte cible
   const e = state.suivi.find(x => x.id === id);
-  const dest = e && suiviCompte(e) === 'courant' ? destinationVirement(e) : '';
+  // (sauf mensualisation épargne avec compte destinataire : son versement est déjà
+  //  créé à l'inscription, il ne faut pas le supprimer en dépointant)
+  const geree = e && e.is_mensualisation && mensuDest(masterDeSuivi(e));
+  const dest = e && !geree && suiviCompte(e) === 'courant' ? destinationVirement(e) : '';
   if (e && dest) {
     const montant = parseFloat(e.debit || 0);
     if (montant > 0) {
@@ -2847,10 +2966,24 @@ async function inscrireMensualisations() {
   }));
 
   setSyncing(true);
-  const { error } = await sb.from('suivi_mensuel').insert(rows);
+  const { data: inserted, error } = await sb.from('suivi_mensuel').insert(rows).select();
+  // Mensualisations épargne : crédite aussi le compte destinataire (ligne miroir)
+  let nbVers = 0;
+  if (!error && inserted) {
+    const miroirs = inserted
+      .map(r => ({ r, dest: mensuDest(masterDeSuivi(r)) }))
+      .filter(x => x.dest && x.dest !== suiviCompte(x.r))
+      .map(x => miroirMensuPayload(x.r, x.dest));
+    if (miroirs.length) {
+      const { error: eMir } = await sb.from('suivi_mensuel').insert(miroirs);
+      if (eMir) showToast('Versements épargne non créés : ' + eMir.message, 'error');
+      else nbVers = miroirs.length;
+    }
+  }
   setSyncing(false);
   if (error) { showToast('Erreur : ' + error.message, 'error'); return; }
-  showToast(`${rows.length} mensualisation${rows.length>1?'s':''} inscrite${rows.length>1?'s':''} ✓`, 'success');
+  showToast(`${rows.length} mensualisation${rows.length>1?'s':''} inscrite${rows.length>1?'s':''} ✓`
+    + (nbVers ? ` + ${nbVers} versement${nbVers>1?'s':''} épargne` : ''), 'success');
   await loadData();
 }
 
@@ -4664,7 +4797,7 @@ function showAddMensu() {
   openModal(`
   <div class="modal-handle"></div>
   <div class="modal-title">Nouvelle mensualisation</div>
-  <div class="modal-form" id="mensu-form">
+  <div class="modal-form" id="mensu-form" oninput="majChampDestMensu()" onclick="setTimeout(majChampDestMensu,0)" onkeyup="majChampDestMensu()">
     ${libSelects()}
     <div class="row2">
       <div class="form-group">
@@ -4684,6 +4817,7 @@ function showAddMensu() {
       <label>Jour du mois</label>
       <input type="number" name="jour" min="1" max="31" placeholder="Ex: 5">
     </div>
+    ${champCompteDestMensu(null)}
     <div class="form-group"><label>Montants par mois (laisser vide si absent)</label>${monthsFields()}</div>
     <div class="modal-actions">
       <button class="btn-cancel" onclick="closeModal()">Annuler</button>
@@ -4698,7 +4832,7 @@ function showEditMensu(id) {
   openModal(`
   <div class="modal-handle"></div>
   <div class="modal-title">Modifier la mensualisation</div>
-  <div class="modal-form" id="mensu-form">
+  <div class="modal-form" id="mensu-form" oninput="majChampDestMensu()" onclick="setTimeout(majChampDestMensu,0)" onkeyup="majChampDestMensu()">
     ${libSelects(m)}
     <div class="row2">
       <div class="form-group">
@@ -4719,6 +4853,7 @@ function showEditMensu(id) {
       <label>Jour du mois</label>
       <input type="number" name="jour" min="1" max="31" value="${m.jour}">
     </div>
+    ${champCompteDestMensu(m)}
     <div class="form-group"><label>Montants par mois</label>${monthsFields(m)}</div>
     <div class="modal-actions">
       <button class="btn-danger" onclick="deleteMensu('${id}')">Supprimer</button>
@@ -4734,6 +4869,7 @@ async function saveMensu(id) {
   const data = {};
   form.querySelectorAll('[name]').forEach(el => {
     if (el.name === 'repeat_all') return; // case à cocher : pas une colonne en base
+    if (el.name === 'compte_dest') return; // stocké dans parametres.mensu_dest
     const v = el.value.trim();
     if (MOIS_KEYS.includes(el.name)) { data[el.name] = parseMontant(v); }
     else { data[el.name] = v || null; }
@@ -4750,16 +4886,24 @@ async function saveMensu(id) {
 
   // Mémorise l'état AVANT modification pour pouvoir détecter ce qui a changé
   const oldMensu = id ? state.mensualisations.find(m => m.id === id) : null;
+  // Compte destinataire (épargne) : champ visible seulement pour une mensu épargne
+  const destGrp   = document.getElementById('mensu-dest-grp');
+  const destSel   = form.querySelector('[name="compte_dest"]');
+  const compteDest = (destSel && destGrp && destGrp.style.display !== 'none') ? (destSel.value || '') : '';
+  const oldDest    = oldMensu ? mensuDest(oldMensu) : '';
 
   setSyncing(true);
-  let err;
+  let err, mensuId = id;
   if (id) {
     data.updated_at = new Date().toISOString();
     ({ error: err } = await sb.from('mensualisations').update(data).eq('id', id));
   } else {
-    ({ error: err } = await sb.from('mensualisations').insert(data));
+    let ins;
+    ({ data: ins, error: err } = await sb.from('mensualisations').insert(data).select('id'));
+    mensuId = ins && ins[0] && ins[0].id;
   }
   if (err) { setSyncing(false); showToast('Erreur : ' + err.message, 'error'); return; }
+  if (mensuId && compteDest !== oldDest) await setMensuDest(mensuId, compteDest);
 
   // Si on a modifié le jour d'une mensualisation, propage le changement aux
   // opérations déjà inscrites dans le Suivi qui correspondent à cette mensu.
@@ -4807,6 +4951,12 @@ async function saveMensu(id) {
       if (!eM && rowsM) montantsPropages += rowsM.length;
     }
   }
+  // Versements vers le compte d'épargne : aligne les lignes déjà inscrites de
+  // l'année affichée (création, nouveau jour/montant, changement ou retrait du compte)
+  let miroirs = 0;
+  if (id && oldMensu && (compteDest || oldDest) && !anneeArchivee(state.annee)) {
+    miroirs = await syncMiroirsMensu(oldMensu.libelle_principal, oldMensu.libelle_secondaire, compteDest, state.annee);
+  }
   setSyncing(false);
 
   // Enrichit automatiquement la liste des libellés
@@ -4818,6 +4968,12 @@ async function saveMensu(id) {
     const parts = [];
     if (propagated)       parts.push(`date sur ${propagated} ligne${propagated>1?'s':''}`);
     if (montantsPropages) parts.push(`montant sur ${montantsPropages} ligne${montantsPropages>1?'s':''}`);
+    if (miroirs) {
+      const nomDest = compteDest ? ((getComptes().find(c => c.id === compteDest) || {}).nom || 'compte') : '';
+      parts.push(compteDest
+        ? `versement ${nomDest} sur ${miroirs} ligne${miroirs>1?'s':''}`
+        : `versement retiré sur ${miroirs} ligne${miroirs>1?'s':''}`);
+    }
     msg = parts.length
       ? `Mensualisation mise à jour — ${parts.join(' + ')} du Suivi.`
       : 'Mensualisation mise à jour';
