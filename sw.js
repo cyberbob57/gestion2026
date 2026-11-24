@@ -1,4 +1,4 @@
-const CACHE = 'gestion2026-v130';
+const CACHE = 'gestion2026-v131';
 const ASSETS = ['./index.html', './app.css', './app.js', './icon.svg', './icon.png'];
 
 self.addEventListener('install', e => {

@@ -3427,7 +3427,13 @@ async function saveSuiviEntry(id) {
     }
   }
   setSyncing(false);
-  if (err) { showToast('Erreur : ' + err.message, 'error'); return; }
+  if (err) {
+    // Message complet (le bandeau coupe le nom de la règle de la base, utile au diagnostic)
+    const detail = [err.message, err.details, err.hint, err.code ? 'code ' + err.code : ''].filter(Boolean).join('\n');
+    showToast('Erreur : ' + err.message, 'error');
+    alert("L'opération n'a pas été enregistrée.\n\n" + detail);
+    return;
+  }
   // Enrichit automatiquement la liste des libellés si une saisie libre apparaît
   await ensureLibelleExists(data.libelle_principal, data.libelle_secondaire);
   // Si on a déplacé la date d'une opération issue d'une mensualisation, proposer
@@ -4746,11 +4752,12 @@ function echeanceMultiGroup4X(uid, isVisible, baseJour, baseMois, baseAnnee) {
   for (let y = baseAnnee - 1; y <= baseAnnee + 2; y++) annees.push(y);
   const def = (delta) => {
     if (!baseJour) return { j:'', m: baseMois || (state.mois+1), a: baseAnnee || state.annee };
-    const d = new Date(baseAnnee || state.annee, (baseMois || (state.mois+1)) - 1 + delta, baseJour);
+    const a0 = baseAnnee || state.annee, m0 = (baseMois || (state.mois+1)) - 1 + delta;
+    const d = new Date(a0, m0, Math.min(baseJour, new Date(a0, m0 + 1, 0).getDate()));
     return { j: d.getDate(), m: d.getMonth()+1, a: d.getFullYear() };
   };
   const row = (n, def) => `
-    <div class="ech-row">
+    <div class="ech-row" data-ech="${n}" onchange="this.dataset.touched='1'">
       <span class="ech-label">Éch. ${n}/4</span>
       <input type="number" name="ech${n}_jour" min="1" max="31" value="${def.j}" placeholder="Jour" class="ech-input ech-jour">
       <select name="ech${n}_mois" class="ech-input ech-mois">
@@ -4781,6 +4788,7 @@ function toggleEcheance4X(sel, uid) {
   // Le multi (4 dates) ne s'affiche que pour une nouvelle saisie (présent dans le DOM si !id à la création du form)
   if (multi) multi.style.display = isPp4X ? '' : 'none';
   if (single) single.style.display = (isPp4X && !multi) ? '' : 'none';
+  if (isPp4X && multi) refreshEch1Recap(uid);
 }
 // Met à jour le récap "Éch. 1/4" en haut du bloc quand la date principale change
 function refreshEch1Recap(uid) {
@@ -4791,6 +4799,27 @@ function refreshEch1Recap(uid) {
   const a = root.querySelector('[name="annee"]')?.value || '—';
   const el = document.getElementById('ech1-recap-' + uid);
   if (el) el.textContent = `${j} / ${MOIS_FR[m-1] || '—'} / ${a}`;
+  // Échéances 2 à 4 : un mois d'écart chacune, recalculées depuis la date de l'achat
+  // (passage d'année compris), sauf si l'utilisateur les a modifiées à la main.
+  const jour = parseInt(j), annee = parseInt(a);
+  if (!jour || !m || !annee) return;
+  root.querySelectorAll('#echeance-multi-grp-' + uid + ' .ech-row[data-ech]').forEach(row => {
+    if (row.dataset.touched === '1') return;
+    const n = parseInt(row.dataset.ech);
+    // Jour borné au dernier jour du mois cible (ex. 31 janv. → 28/29 févr.)
+    const dernier = new Date(annee, m - 1 + (n - 1) + 1, 0);
+    const d = new Date(annee, m - 1 + (n - 1), Math.min(jour, dernier.getDate()));
+    const sJ = row.querySelector('[name="ech' + n + '_jour"]');
+    const sM = row.querySelector('[name="ech' + n + '_mois"]');
+    const sA = row.querySelector('[name="ech' + n + '_annee"]');
+    if (sJ) sJ.value = d.getDate();
+    if (sM) sM.value = String(d.getMonth() + 1);
+    if (sA) {
+      const y = String(d.getFullYear());
+      if (![...sA.options].some(o => o.value === y)) sA.add(new Option(y, y));
+      sA.value = y;
+    }
+  });
 }
 
 function showAddMensu() {
