@@ -3500,6 +3500,15 @@ async function proposerAlignerMensuMaster(oldEntry, newJour, currentId) {
 // fiche Mensuel (le « maître ») et les autres mois déjà inscrits gardent l'ancien
 // montant. On propose ici de reporter le nouveau montant sur toute l'année, pour
 // que le changement « tienne » partout (et que « Synchroniser » ne le rétablisse pas).
+// Lignes du Suivi inscrites pour une mensualisation (libellés), sur une année et
+// éventuellement un mois (mois = null → toute l'année). Hors lignes miroirs épargne.
+function lignesMensuSuivi(lp, ls, annee, mois) {
+  return state.suivi.filter(e => e.is_mensualisation && !e.source_id
+    && e.annee === annee && (mois == null || e.mois === mois)
+    && (e.libelle_principal || '') === (lp || '')
+    && (e.libelle_secondaire || null) === (ls || null));
+}
+
 async function proposerAlignerMensuMontant(oldEntry, data, currentId) {
   if (!oldEntry || !oldEntry.is_mensualisation) return;          // pas une mensualisation
   // Montant = crédit ou débit selon l'opération.
@@ -3539,15 +3548,11 @@ async function proposerAlignerMensuMontant(oldEntry, data, currentId) {
   const champ = master.operation === 'Crédit'
     ? { credit: newMnt, debit: null }
     : { debit: newMnt, credit: null };
-  let q = sb.from('suivi_mensuel')
-    .update(champ)
-    .eq('is_mensualisation', true)
-    .eq('annee', oldEntry.annee)
-    .gte('mois', data.mois)
-    .eq('libelle_principal', lp)
-    .neq('id', currentId);
-  q = ls ? q.eq('libelle_secondaire', ls) : q.is('libelle_secondaire', null);
-  await q;
+  //    Les lignes déjà pointées (passées en banque) ne sont jamais modifiées.
+  const ids = lignesMensuSuivi(lp, ls, oldEntry.annee, null)
+    .filter(e => e.mois >= data.mois && e.id !== currentId && e.pointe !== '✓')
+    .map(e => e.id);
+  if (ids.length) await sb.from('suivi_mensuel').update(champ).in('id', ids);
   setSyncing(false);
   showToast(`Montant reporté (${fmt(newMnt)}) sur ${moisFr} et suivants ✓`, 'success');
 }
@@ -4955,7 +4960,7 @@ async function saveMensu(id) {
   // Propage aussi les changements de MONTANT, mois par mois, vers les lignes déjà
   // inscrites au Suivi (année d'exercice). Sinon le Mensuel affiche « réel: … » en
   // rouge tant que le Suivi garde l'ancien montant.
-  let montantsPropages = 0;
+  let montantsPropages = 0, pointeesProtegees = 0;
   if (id && oldMensu && !anneeArchivee(state.annee)) {
     const anneeEx = state.annee;
     for (let i = 0; i < 12; i++) {
@@ -4967,16 +4972,14 @@ async function saveMensu(id) {
       const champ = data.operation === 'Crédit'
         ? { credit: newV, debit: null }
         : { debit: newV, credit: null };
-      let qm = sb.from('suivi_mensuel')
-        .update(champ)
-        .eq('is_mensualisation', true)
-        .eq('annee', anneeEx)
-        .eq('mois', i + 1)
-        .eq('libelle_principal', oldMensu.libelle_principal || '');
-      qm = oldMensu.libelle_secondaire
-        ? qm.eq('libelle_secondaire', oldMensu.libelle_secondaire)
-        : qm.is('libelle_secondaire', null);
-      const { data: rowsM, error: eM } = await qm.select('id');
+      // Une ligne POINTÉE correspond à ce que la banque a réellement passé : on ne la
+      // modifie jamais (sinon le rapprochement des mois passés devient faux).
+      const lignes = lignesMensuSuivi(oldMensu.libelle_principal, oldMensu.libelle_secondaire, anneeEx, i + 1);
+      pointeesProtegees += lignes.filter(e => e.pointe === '✓').length;
+      const ids = lignes.filter(e => e.pointe !== '✓').map(e => e.id);
+      if (!ids.length) continue;
+      const { data: rowsM, error: eM } = await sb.from('suivi_mensuel')
+        .update(champ).in('id', ids).select('id');
       if (!eM && rowsM) montantsPropages += rowsM.length;
     }
   }
@@ -5006,6 +5009,7 @@ async function saveMensu(id) {
     msg = parts.length
       ? `Mensualisation mise à jour — ${parts.join(' + ')} du Suivi.`
       : 'Mensualisation mise à jour';
+    if (pointeesProtegees) msg += ` (${pointeesProtegees} ligne${pointeesProtegees>1?'s':''} déjà pointée${pointeesProtegees>1?'s':''} non modifiée${pointeesProtegees>1?'s':''})`;
   }
   showToast(msg, 'success');
   closeModal();
