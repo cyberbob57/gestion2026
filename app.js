@@ -678,16 +678,34 @@ async function initSupabase(url, key) {
   }
 }
 
+// 17/12/2026 : Supabase ne renvoie que 1 000 lignes par requête. Le Suivi a passé
+// 1 001 lignes : la dernière (Ordures ménagères du 31/07, pointée) n'était plus
+// chargée, d'où un faux écart de 28,20 € au rapprochement de décembre.
+// On lit donc par pages de 1 000 jusqu'à la dernière. `id` en dernier tri garde un
+// ordre stable d'une page à l'autre. Une page en erreur → { data: null } : l'état
+// n'est pas remplacé par une liste incomplète.
+const PAGE_SB = 1000;
+async function selectTout(table, trier) {
+  const tout = [];
+  for (let debut = 0; ; debut += PAGE_SB) {
+    const { data, error } = await trier(sb.from(table).select('*'))
+      .order('id').range(debut, debut + PAGE_SB - 1);
+    if (error) return { data: null, error };
+    tout.push(...(data || []));
+    if (!data || data.length < PAGE_SB) return { data: tout, error: null };
+  }
+}
+
 async function loadData() {
   if (!sb) return;
   setSyncing(true);
   try {
     const [r1, r2, r3, r4, r5] = await Promise.all([
-      sb.from('mensualisations').select('*').order('jour'),
-      sb.from('transactions').select('*').order('date_transaction', { ascending: false }),
-      sb.from('libelles').select('*').order('ordre'),
-      sb.from('suivi_mensuel').select('*').order('jour').order('ordre'),
-      sb.from('soldes_depart').select('*'),
+      selectTout('mensualisations', q => q.order('jour')),
+      selectTout('transactions', q => q.order('date_transaction', { ascending: false })),
+      selectTout('libelles', q => q.order('ordre')),
+      selectTout('suivi_mensuel', q => q.order('jour').order('ordre')),
+      selectTout('soldes_depart', q => q),
     ]);
     if (r1.data) state.mensualisations = r1.data;
     if (r2.data) state.transactions = r2.data;
